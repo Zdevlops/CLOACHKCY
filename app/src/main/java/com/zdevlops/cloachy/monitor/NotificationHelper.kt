@@ -83,6 +83,28 @@ object NotificationHelper {
             .build()
     }
 
+    fun buildOverlayNotification(context: Context, statusText: String): android.app.Notification {
+        ensureChannels(context)
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        val pi = PendingIntent.getActivity(
+            context,
+            3,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        return NotificationCompat.Builder(context, CHANNEL_SERVICE_ID)
+            .setSmallIcon(android.R.drawable.stat_notify_sync)
+            .setContentTitle("CLOACHY · Overlay FPS Aktif")
+            .setContentText(statusText)
+            .setContentIntent(pi)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .build()
+    }
+
     fun sendGpuAutoDowngradeAlert(
         context: Context,
         gpuPercent: Int,

@@ -14,11 +14,16 @@ import kotlin.math.roundToInt
 
 object SystemTelemetryMonitor {
 
+    private const val FPS_CACHE_MS = 600L
+    private const val FPS_UNKNOWN = "Tidak terukur"
+
     private var prevCpuTotal: Long = 0L
     private var prevCpuIdle: Long = 0L
     private var cachedFps: Int = 0
     private var cachedFpsSource: String = "Standby"
     private var lastFpsSampleMs: Long = 0L
+    private var lastGfxFrameTotal: Long = -1L
+    private var lastGfxSampleMs: Long = 0L
 
     fun isRobloxRunningReal(context: Context): Boolean {
         try {
@@ -54,49 +59,137 @@ object SystemTelemetryMonitor {
         return false
     }
 
+    @Synchronized
     fun readAccurateSurfaceFlingerFps(robloxActive: Boolean): Pair<Int, String> {
         val now = System.currentTimeMillis()
-        if (now - lastFpsSampleMs < 900L && cachedFps > 0) {
+        if (cachedFpsSource.isNotEmpty() && cachedFpsSource != FPS_UNKNOWN &&
+            now - lastFpsSampleMs < FPS_CACHE_MS
+        ) {
             return cachedFps to cachedFpsSource
         }
 
-        val cmd = buildString {
-            append("LAYER=$(dumpsys SurfaceFlinger --list 2>/dev/null | grep -E 'com.roblox.client|SurfaceView' | tail -n 1); ")
-            append("if [ -n \"${'$'}LAYER\" ]; then ")
-            append("dumpsys SurfaceFlinger --latency \"${'$'}LAYER\" 2>/dev/null | tail -n 60; ")
-            append("fi")
-        }
-        val (code, out) = ShizukuRobloxManager.runShizukuShellCommand(cmd)
-        if (code == 0 && out.isNotBlank()) {
-            val timestampsNs = mutableListOf<Long>()
-            for (line in out.lines()) {
-                val cols = line.trim().split(Regex("\\s+"))
-                if (cols.size >= 3) {
-                    val presentNs = cols[1].toLongOrNull() ?: 0L
-                    if (presentNs > 0L && presentNs != Long.MAX_VALUE) {
-                        timestampsNs.add(presentNs)
-                    }
-                }
-            }
-            if (timestampsNs.size >= 3) {
-                val durationNs = timestampsNs.last() - timestampsNs.first()
-                if (durationNs > 0L) {
-                    val frameCount = timestampsNs.size - 1
-                    val realFps = ((frameCount * 1_000_000_000.0) / durationNs).roundToInt().coerceIn(1, 240)
-                    cachedFps = realFps
-                    cachedFpsSource = "SurfaceFlinger"
-                    lastFpsSampleMs = now
-                    return realFps to "SurfaceFlinger"
-                }
-            }
+        if (!robloxActive) {
+            cacheFps(0, "Standby", now)
+            return 0 to "Standby"
         }
 
-        val fallback = if (robloxActive) 60 else 0
-        val src = if (robloxActive) "Est. Active" else "Standby"
-        cachedFps = fallback
-        cachedFpsSource = src
+        // Satu panggilan shell, tiga sumber data: SurfaceFlinger latency,
+        // gfxinfo framestats (Android 12+), dan penghitung total frame.
+        val cmd = buildString {
+            append("L=\"${'$'}(dumpsys SurfaceFlinger --list 2>/dev/null | grep -i 'SurfaceView' | grep -i 'roblox' | head -n 1)\"; ")
+            append("[ -z \"${'$'}L\" ] && L=\"${'$'}(dumpsys SurfaceFlinger --list 2>/dev/null | grep -Ei 'com.roblox.client|SurfaceView' | head -n 1)\"; ")
+            append("echo '__SF__'; ")
+            append("if [ -n \"${'$'}L\" ]; then dumpsys SurfaceFlinger --latency \"${'$'}L\" 2>/dev/null; fi; ")
+            append("echo '__GFXSTATS__'; ")
+            append("dumpsys gfxinfo ${ShizukuRobloxManager.ROBLOX_PACKAGE} framestats 2>/dev/null; ")
+            append("echo '__GFXTOTAL__'; ")
+            append("dumpsys gfxinfo ${ShizukuRobloxManager.ROBLOX_PACKAGE} 2>/dev/null | grep -m1 'Total frames rendered'")
+        }
+        val (_, out) = ShizukuRobloxManager.runShizukuShellCommand(cmd)
+
+        val sfPart = sectionBetween(out, "__SF__", "__GFXSTATS__")
+        val gfxPart = sectionBetween(out, "__GFXSTATS__", "__GFXTOTAL__")
+        val totalPart = sectionBetween(out, "__GFXTOTAL__", null)
+
+        val sfFps = parseSurfaceFlingerLatency(sfPart)
+        if (sfFps > 0) {
+            cacheFps(sfFps, "SurfaceFlinger", now)
+            return sfFps to "SurfaceFlinger"
+        }
+
+        val gfxFps = parseGfxInfoFrameStats(gfxPart)
+        if (gfxFps > 0) {
+            cacheFps(gfxFps, "GfxInfo", now)
+            return gfxFps to "GfxInfo"
+        }
+
+        val counterFps = parseGfxInfoTotalFrames(totalPart)
+        if (counterFps > 0) {
+            cacheFps(counterFps, "GfxInfo Counter", now)
+            return counterFps to "GfxInfo Counter"
+        }
+
+        cacheFps(0, FPS_UNKNOWN, now)
+        return 0 to FPS_UNKNOWN
+    }
+
+    private fun cacheFps(fps: Int, source: String, now: Long) {
+        cachedFps = fps
+        cachedFpsSource = source
         lastFpsSampleMs = now
-        return fallback to src
+    }
+
+    private fun sectionBetween(raw: String, startMarker: String, endMarker: String?): String {
+        val start = raw.indexOf(startMarker)
+        if (start < 0) return ""
+        val from = start + startMarker.length
+        val end = if (endMarker != null) raw.indexOf(endMarker, from) else -1
+        return if (end < 0) raw.substring(from) else raw.substring(from, end)
+    }
+
+    private fun parseSurfaceFlingerLatency(raw: String): Int {
+        if (raw.isBlank()) return 0
+        val stamps = ArrayList<Long>()
+        for (line in raw.lines()) {
+            val cols = line.trim().split(Regex("\\s+"))
+            if (cols.size < 3) continue
+            val presentNs = cols[1].toLongOrNull() ?: continue
+            if (presentNs > 0L && presentNs != Long.MAX_VALUE) stamps.add(presentNs)
+        }
+        return fpsFromTimestamps(stamps)
+    }
+
+    private fun parseGfxInfoFrameStats(raw: String): Int {
+        if (raw.isBlank()) return 0
+        var completedIdx = -1
+        var profileBlocks = 0
+        var inData = false
+        val stamps = ArrayList<Long>()
+        for (line in raw.lines()) {
+            val t = line.trim()
+            if (t.startsWith("---PROFILEDATA---")) {
+                profileBlocks++
+                inData = profileBlocks == 1
+                continue
+            }
+            if (!inData) continue
+            if (t.startsWith("Flags")) {
+                completedIdx = t.split(",").indexOfFirst { it.trim().equals("FrameCompleted", true) }
+                continue
+            }
+            if (t.isEmpty() || completedIdx < 0) continue
+            val cols = t.split(",")
+            if (cols.size <= completedIdx) continue
+            val frameCompletedNs = cols[completedIdx].trim().toLongOrNull() ?: continue
+            if (frameCompletedNs > 0L) stamps.add(frameCompletedNs)
+        }
+        return fpsFromTimestamps(stamps)
+    }
+
+    private fun parseGfxInfoTotalFrames(raw: String): Int {
+        val total = Regex("Total frames rendered:\\s*(\\d+)").find(raw)
+            ?.groupValues?.get(1)?.toLongOrNull() ?: return 0
+        val now = System.currentTimeMillis()
+        if (lastGfxFrameTotal < 0L || lastGfxSampleMs == 0L) {
+            lastGfxFrameTotal = total
+            lastGfxSampleMs = now
+            return 0
+        }
+        val deltaFrames = total - lastGfxFrameTotal
+        val deltaMs = now - lastGfxSampleMs
+        lastGfxFrameTotal = total
+        lastGfxSampleMs = now
+        if (deltaFrames <= 0L || deltaMs <= 0L) return 0
+        return ((deltaFrames * 1000.0) / deltaMs).roundToInt().coerceIn(1, 240)
+    }
+
+    private fun fpsFromTimestamps(stamps: MutableList<Long>): Int {
+        if (stamps.size < 3) return 0
+        stamps.sort()
+        val durationNs = stamps.last() - stamps.first()
+        if (durationNs <= 0L) return 0
+        val fps = ((stamps.size - 1) * 1_000_000_000.0 / durationNs).roundToInt()
+        return fps.coerceIn(1, 240)
     }
 
     fun readRealCpuLoadPercent(): Int? {

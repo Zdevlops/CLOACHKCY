@@ -62,7 +62,8 @@ class GpuGuardService : Service() {
                         context = this@GpuGuardService,
                         jsonContent = json,
                         graphicsLevel = settings.graphicsQuality,
-                        forceStopRoblox = false
+                        forceStopRoblox = false,
+                        framerateLimit = settings.framerateLimit
                     )
                 }
 
@@ -152,7 +153,8 @@ class GpuGuardService : Service() {
             context = this,
             jsonContent = json,
             graphicsLevel = adjustedSettings.graphicsQuality,
-            forceStopRoblox = false
+            forceStopRoblox = false,
+            framerateLimit = adjustedSettings.framerateLimit
         )
 
         val summaryText = if (isMax100) {

@@ -3,6 +3,7 @@ package com.zdevlops.cloachy.monitor
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
@@ -28,11 +29,29 @@ class PerformanceOverlayService : Service() {
     private var cpuTextView: TextView? = null
     private var gpuTextView: TextView? = null
 
+    private companion object {
+        const val OVERLAY_NOTIF_ID = 7004
+    }
+
     override fun onCreate() {
         super.onCreate()
         if (!Settings.canDrawOverlays(this)) {
             stopSelf()
             return
+        }
+        // Foreground service: tanpa ini sistem membunuh overlay tiap beberapa detik.
+        val notification = NotificationHelper.buildOverlayNotification(
+            this,
+            "FPS & telemetri tampil di atas game"
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(
+                OVERLAY_NOTIF_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            )
+        } else {
+            startForeground(OVERLAY_NOTIF_ID, notification)
         }
         setupOverlayWindow()
         startTelemetryLoop()
@@ -156,13 +175,23 @@ class PerformanceOverlayService : Service() {
     private fun startTelemetryLoop() {
         scope.launch {
             while (isActive) {
-                val state = withContext(Dispatchers.IO) {
-                    SystemTelemetryMonitor.sampleLiveTelemetry(this@PerformanceOverlayService, null)
+                try {
+                    if (!Settings.canDrawOverlays(this@PerformanceOverlayService)) {
+                        stopSelf()
+                        break
+                    }
+                    val state = withContext(Dispatchers.IO) {
+                        SystemTelemetryMonitor.sampleLiveTelemetry(this@PerformanceOverlayService, null)
+                    }
+                    val fpsLabel = if (state.fps > 0) "FPS ${state.fps}" else "FPS --"
+                    fpsTextView?.text = fpsLabel
+                    cpuTextView?.text = "CPU ${state.cpuLoadPercent}%"
+                    gpuTextView?.text = "GPU ${state.gpuLoadPercent}%"
+                } catch (_: CancellationException) {
+                    break
+                } catch (_: Exception) {
+                    // Jangan biarkan satu sampel gagal mematikan overlay.
                 }
-                val fpsLabel = if (state.fps > 0) "FPS ${state.fps}" else "FPS --"
-                fpsTextView?.text = fpsLabel
-                cpuTextView?.text = "CPU ${state.cpuLoadPercent}%"
-                gpuTextView?.text = "GPU ${state.gpuLoadPercent}%"
                 delay(1000L)
             }
         }
@@ -179,6 +208,10 @@ class PerformanceOverlayService : Service() {
         } catch (_: Exception) {
         }
         rootContainer = null
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } catch (_: Exception) {
+        }
         super.onDestroy()
     }
 

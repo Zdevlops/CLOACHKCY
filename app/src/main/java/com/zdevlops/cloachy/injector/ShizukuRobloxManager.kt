@@ -13,6 +13,7 @@ import com.zdevlops.cloachy.model.UpdatePolicyMode
 import rikka.shizuku.Shizuku
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
@@ -127,7 +128,7 @@ object ShizukuRobloxManager {
         }
     }
 
-    fun runShizukuShellCommand(command: String): Pair<Int, String> {
+    fun runShizukuShellCommand(command: String, timeoutMs: Long = 15_000L): Pair<Int, String> {
         return try {
             if (!Shizuku.pingBinder() || Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
                 return -1 to "Shizuku belum aktif atau izin belum diberikan"
@@ -139,21 +140,49 @@ object ShizukuRobloxManager {
                 String::class.java
             )
             method.isAccessible = true
-            val process = method.invoke(null, arrayOf("sh", "-c", command), null, null) as Process
-            val output = process.inputStream.bufferedReader().readText()
-            val error = process.errorStream.bufferedReader().readText()
-            val exitCode = process.waitFor()
-            exitCode to (output.ifBlank { error })
+            // stderr digabung ke stdout: kalau dibaca terpisah, buffer yang penuh bisa
+            // membuat readText() nunggu selamanya dan app terlihat "berhenti-berhenti".
+            val process = method.invoke(null, arrayOf("sh", "-c", "$command 2>&1"), null, null) as Process
+            val output = StringBuilder()
+            val reader = Thread {
+                try {
+                    process.inputStream.bufferedReader().use { stream ->
+                        val buffer = CharArray(4096)
+                        while (true) {
+                            val read = stream.read(buffer)
+                            if (read <= 0) break
+                            output.append(buffer, 0, read)
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            reader.isDaemon = true
+            reader.start()
+            if (!process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)) {
+                try {
+                    process.destroy()
+                } catch (_: Exception) {
+                }
+                reader.join(400)
+                return -2 to (output.toString().ifBlank { "Timeout menunggu perintah shell" })
+            }
+            reader.join(800)
+            process.exitValue() to output.toString()
         } catch (e: Exception) {
             -1 to (e.message ?: "Gagal menjalankan perintah Shizuku")
         }
     }
 
+    // Roblox Android hanya membaca FFlag dari sini (dimiliki shell uid 2000, bisa ditulis Shizuku).
+    const val TMP_FFLAG_PATH = "/data/local/tmp/ClientAppSettings.json"
+
     fun applyAndLockGraphicsSilently(
         context: Context,
         jsonContent: String,
         graphicsLevel: Int,
-        forceStopRoblox: Boolean = false
+        forceStopRoblox: Boolean = false,
+        framerateLimit: Int = 0
     ): Pair<Boolean, String> {
         FflagRepository.exportClientAppSettings(context, jsonContent)
         val env = checkEnvironment(context)
@@ -162,49 +191,59 @@ object ShizukuRobloxManager {
         }
 
         val clamped = graphicsLevel.coerceIn(1, 21)
+        // base64 menghindari masalah quoting/karakter JSON di dalam shell.
         val encodedJson = Base64.encodeToString(jsonContent.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
-        val extFiles = "/storage/emulated/0/Android/data/$ROBLOX_PACKAGE/files"
-        val extClientDir = "$extFiles/ClientSettings"
-        val extClientFile = "$extClientDir/ClientAppSettings.json"
-        val extXml = "$extFiles/GlobalBasicSettings_13.xml"
+        val extClientDir = "/storage/emulated/0/Android/data/$ROBLOX_PACKAGE/files/ClientSettings"
 
         val shellCmd = buildString {
             if (forceStopRoblox) {
                 append("am force-stop $ROBLOX_PACKAGE; ")
             }
-            append("chmod 777 \"$extClientDir\" 2>/dev/null || true; ")
-            append("chmod 666 \"$extClientFile\" \"$extXml\" 2>/dev/null || true; ")
-            append("mkdir -p \"$extClientDir\" && ")
-            append("echo \"$encodedJson\" | base64 -d > \"$extClientFile\"; ")
-
-            append("if [ -f \"$extXml\" ]; then ")
-            append("sed -i 's|<int name=\"GraphicsQualityLevel\">[^<]*</int>|<int name=\"GraphicsQualityLevel\">$clamped</int>|g' \"$extXml\"; ")
-            append("sed -i 's|<int name=\"SavedQualityLevel\">[^<]*</int>|<int name=\"SavedQualityLevel\">$clamped</int>|g' \"$extXml\"; ")
-            append("fi; ")
-
-            append("chmod 444 \"$extClientFile\" \"$extXml\" 2>/dev/null || true; ")
-            append("chmod 555 \"$extClientDir\" 2>/dev/null || true; ")
-
-            append("INT_DIR=\"/data/data/$ROBLOX_PACKAGE/files\"; ")
-            append("if [ -d \"${'$'}INT_DIR\" ]; then ")
-            append("chmod 777 \"${'$'}INT_DIR/ClientSettings\" 2>/dev/null || true; ")
-            append("chmod 666 \"${'$'}INT_DIR/ClientSettings/ClientAppSettings.json\" \"${'$'}INT_DIR/GlobalBasicSettings_13.xml\" 2>/dev/null || true; ")
-            append("mkdir -p \"${'$'}INT_DIR/ClientSettings\" && echo \"$encodedJson\" | base64 -d > \"${'$'}INT_DIR/ClientSettings/ClientAppSettings.json\"; ")
-            append("if [ -f \"${'$'}INT_DIR/GlobalBasicSettings_13.xml\" ]; then ")
-            append("sed -i 's|<int name=\"GraphicsQualityLevel\">[^<]*</int>|<int name=\"GraphicsQualityLevel\">$clamped</int>|g' \"${'$'}INT_DIR/GlobalBasicSettings_13.xml\"; ")
-            append("sed -i 's|<int name=\"SavedQualityLevel\">[^<]*</int>|<int name=\"SavedQualityLevel\">$clamped</int>|g' \"${'$'}INT_DIR/GlobalBasicSettings_13.xml\"; ")
-            append("fi; ")
-            append("chmod 444 \"${'$'}INT_DIR/ClientSettings/ClientAppSettings.json\" \"${'$'}INT_DIR/GlobalBasicSettings_13.xml\" 2>/dev/null || true; ")
-            append("chmod 555 \"${'$'}INT_DIR/ClientSettings\" 2>/dev/null || true; ")
-            append("fi")
+            // 1. Tulis FFlag ke path yang dibaca client Roblox Android.
+            append("TMP=\"$TMP_FFLAG_PATH\"; ")
+            append("mkdir -p \"${'$'}(dirname \"${'$'}TMP\")\" 2>/dev/null || true; ")
+            append("echo \"$encodedJson\" | base64 -d > \"${'$'}TMP.new\" && ")
+            append("chmod 644 \"${'$'}TMP.new\" && mv -f \"${'$'}TMP.new\" \"${'$'}TMP\"; ")
+            // 2. Mirror ke folder external Roblox untuk build yang membaca path ini.
+            append("EXT=\"$extClientDir\"; ")
+            // Lepas lock 444/555 yang ditinggal versi lama supaya file bisa ditimpa.
+            append("[ -d \"${'$'}EXT\" ] && chmod 755 \"${'$'}EXT\" 2>/dev/null; ")
+            append("[ -f \"${'$'}EXT/ClientAppSettings.json\" ] && chmod 644 \"${'$'}EXT/ClientAppSettings.json\" 2>/dev/null; ")
+            append("mkdir -p \"${'$'}EXT\" 2>/dev/null && { ")
+            append("echo \"$encodedJson\" | base64 -d > \"${'$'}EXT/ClientAppSettings.json\" 2>/dev/null; ")
+            append("chmod 644 \"${'$'}EXT/ClientAppSettings.json\" 2>/dev/null; } || true; ")
+            // 3. Lepas frame-rate cap sistem (Roblox tetap pakai FFlag di JSON).
+            if (framerateLimit > 0) {
+                append("setprop debug.graphics.game_default_frame_rate.disabled true 2>/dev/null || true; ")
+            }
+            // 4. Verifikasi nyata: file ada, isinya diawali '{', lalu laporkan ukurannya.
+            append("if [ ! -s \"${'$'}TMP\" ]; then echo \"ERR:file-kosong\"; exit 3; fi; ")
+            append("FIRST=\"${'$'}(head -c 1 \"${'$'}TMP\")\"; ")
+            append("[ \"${'$'}FIRST\" = \"{\" ] || { echo \"ERR:json-invalid\"; exit 4; }; ")
+            append("echo \"OK:${'$'}(wc -c < \"${'$'}TMP\")\"")
         }
 
-        val (code, err) = runShizukuShellCommand(shellCmd)
-        return if (code == 0) {
-            true to "Grafik Lv. $clamped diterapkan & dikunci otomatis di balik layar"
+        val (code, result) = runShizukuShellCommand(shellCmd)
+        return if (code == 0 && result.contains("OK:")) {
+            val bytes = result.substringAfterLast("OK:").trim().takeWhile { it.isDigit() }
+            true to "FFlag aktif ($bytes byte) · Grafik Lv. $clamped terkunci"
         } else {
-            false to err
+            val why = result.trim().lines().lastOrNull { it.isNotBlank() } ?: "exit $code"
+            false to "Gagal menulis FFlag: $why"
         }
+    }
+
+    fun readAppliedFflags(): String {
+        val (code, out) = runShizukuShellCommand("cat \"$TMP_FFLAG_PATH\" 2>/dev/null")
+        return if (code == 0) out.trim() else ""
+    }
+
+    fun clearAppliedFflags(): Pair<Boolean, String> {
+        val (code, out) = runShizukuShellCommand(
+            "rm -f \"$TMP_FFLAG_PATH\" \"/storage/emulated/0/Android/data/$ROBLOX_PACKAGE/files/ClientSettings/ClientAppSettings.json\"; " +
+                "am force-stop $ROBLOX_PACKAGE; echo cleaned"
+        )
+        return (code == 0) to out.trim()
     }
 
     fun getRobloxCacheSizeFormatted(): String {
@@ -279,7 +318,8 @@ object ShizukuRobloxManager {
         jsonContent: String,
         graphicsLevel: Int,
         engineMode: InjectorEngineMode,
-        updatePolicy: UpdatePolicyMode
+        updatePolicy: UpdatePolicyMode,
+        framerateLimit: Int = 0
     ): LaunchResult {
         val env = checkEnvironment(context)
         val localSaved = FflagRepository.exportClientAppSettings(context, jsonContent)
@@ -300,7 +340,8 @@ object ShizukuRobloxManager {
                 context = context,
                 jsonContent = jsonContent,
                 graphicsLevel = graphicsLevel,
-                forceStopRoblox = true
+                forceStopRoblox = true,
+                framerateLimit = framerateLimit
             )
             if (ok) {
                 methodDesc = if (engineMode == InjectorEngineMode.HYBRID) "Hybrid (Shizuku Locked)" else "Shizuku Direct"

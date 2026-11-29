@@ -187,7 +187,7 @@ fun CloachyApp(
             val intent = Intent(context, PerformanceOverlayService::class.java)
             context.stopService(intent)
             if (shouldRun) {
-                context.startService(intent)
+                ContextCompat.startForegroundService(context, intent)
             }
         } catch (_: Exception) {
         }
@@ -595,7 +595,8 @@ fun CloachyApp(
                                     jsonContent = jsonOutput,
                                     graphicsLevel = engineSettings.graphicsQuality,
                                     engineMode = engineMode,
-                                    updatePolicy = updatePolicy
+                                    updatePolicy = updatePolicy,
+                                    framerateLimit = engineSettings.framerateLimit
                                 )
                                 val timeStr = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
                                 sessionHistory = listOf(
@@ -630,7 +631,8 @@ fun CloachyApp(
                                             context = context,
                                             jsonContent = combined,
                                             graphicsLevel = engineSettings.graphicsQuality,
-                                            forceStopRoblox = false
+                                            forceStopRoblox = false,
+                                            framerateLimit = engineSettings.framerateLimit
                                         )
                                     }
                                     showMessage(if (ok) msg else "Pengaturan disimpan ($msg)")
